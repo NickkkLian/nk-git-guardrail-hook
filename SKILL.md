@@ -4,7 +4,7 @@ description: "A PreToolUse hook for Claude Code that stops before seven risky gi
 license: MIT
 metadata:
   provenance: own practice (2026-08 to 2026-09); no external source
-  version: 0.1.9
+  version: 0.1.10
 ---
 # Git guardrail hook
 
@@ -24,7 +24,7 @@ is irreversible or dangerous.
    `protected_roots` adds your own project folders to rule 6 (paths up to two levels under those roots). The rule's
    built-in targets (the home folder, the filesystem root, the current folder) need no config.
 3. Restart the session (hooks load at start). Check it is live: `python3 ${CLAUDE_SKILL_DIR}/scripts/guardrail.py --try "git push --force"` prints `ask` and the reason.
-4. Run the quick self-test: `python3 ${CLAUDE_SKILL_DIR}/scripts/guardrail.py --selftest` (original 110 samples plus eight push-line checks; elapsed time printed). The original summary ends `7 of 7 rules on with no config file`. `--selftest-full` additionally runs all push, projection and review regressions, including the hanging-child case; allow several minutes.
+4. Run the quick self-test: `python3 ${CLAUDE_SKILL_DIR}/scripts/guardrail.py --selftest` (150 samples plus eight push-line checks; elapsed time printed). The original summary ends `7 of 7 rules on with no config file`. `--selftest-full` additionally runs all push, projection and review regressions, including the hanging-child case; allow several minutes.
 
 The longer regression suites also run directly with `--selftest`:
 - `python3 ${CLAUDE_SKILL_DIR}/scripts/push_line_selftest.py --selftest`
@@ -38,12 +38,12 @@ These use throwaway local repositories and take several minutes.
 | # | Command shape | Decision | Why it exists |
 |---|---|---|---|
 | 1 | `git push --force` / `-f` / a `+` refspec such as `+main` or `+HEAD:main` (not `--force-with-lease`, with or without `--force-if-includes`) | ask | incident: a shared branch's history rewritten while another session was rebasing onto it |
-| 2 | `git add -A` / `.` / `--all` / `*` / `./` / `:/` | deny (configurable) | incident: with several sessions in one checkout, another session's half-written files were swept into a commit |
-| 3 | `gh repo create/edit --public`, `--visibility public` or `--visibility=public`, `gh api … private=false` or `visibility=public` | ask | incident: an internal page went public because nobody was asked; publishing publishes all history |
+| 2 | `git add -A` / `.` / `--all` / `*` / `./` / `:/` / `$PWD`, also as `git stage` | deny (configurable) | incident: with several sessions in one checkout, another session's half-written files were swept into a commit |
+| 3 | `gh repo create/new/edit --public`, `--visibility public` or `--visibility=public`, `gh api … private=false` or `visibility=public`; the same as a JSON body (`gh api … --input`, `curl … api.github.com/repos/… -d`) | ask | incident: an internal page went public because nobody was asked; publishing publishes all history |
 | 4 | `git push` whose actual source is behind its destination on the selected remote (a real `fetch` is run) | ask | incident: a stale local copy was built and deployed over work that only existed on the remote |
 | 5 | `git push` whose actual source's pending changes delete ≥ 20 files and 3× more than they add or modify (cumulative from the merge-base with its destination) | ask | incident: an interrupted sparse clone left an empty worktree; the commit recorded 1,000+ deletions; add/commit/push all exited 0 |
 | 6 | a recursive `rm` (`-r`, `-rf`, `-fR`, `--recursive`) on the home folder (`~`, `$HOME`, `"${HOME:?}"`, `~/*`, or `*` after `cd ~`), the filesystem root, a folder above home, or `.` / `..`; with `protected_roots` in the config, also on a path ≤ 2 levels under one of those roots | ask | no recorded incident here: the step is irreversible; scratch dirs and temp clones are deliberately not protected |
-| 7 | `curl`/`wget` piped into `sh`/`bash`/`python3`/`node`…, or run through a shell argument: `sh -c "$(curl …)"`, `bash <(curl …)`, `eval "$(curl …)"` | ask | no recorded incident: it runs downloaded code nobody has read, the closing step of an "install script" attack chain; save it, read it, report it |
+| 7 | `curl`/`wget` piped into `sh`/`bash`/`python3`/`node`…, directly, through other stages (`| gunzip | sh`) or behind a wrapper (`| sudo -E bash -`), or run through a shell argument: `sh -c "$(curl …)"`, `bash <(curl …)`, `eval "$(curl …)"` | ask | no recorded incident: it runs downloaded code nobody has read, the closing step of an "install script" attack chain; save it, read it, report it |
 
 Rules 4 and 5 resolve the repository the command acts on (`git -C <path>` > preceding `cd` commands > cwd), because the
 incident behind rule 5 happened in a temporary clone, exactly where a cwd-based check is blind. They resolve each

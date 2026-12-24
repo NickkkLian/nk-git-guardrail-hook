@@ -59,8 +59,21 @@ SHELL_CONSUMER_RE = re.compile(r"(?:^|[\s;&|(`$'\"])(?:\S*/)?" + SHELL_TOKEN + r
 # the usual install line: sh -c "$(curl -fsSL …)", bash <(curl …), eval "$(wget -qO- …)". The shell must stand where a
 # command starts (line start, after ; & | ( or sudo, or after VAR=value words), so prose that quotes the line is not matched.
 DOWNLOAD_ARG_RE = re.compile(r"(?:^|[;&|(]|\bsudo\s)\s*(?:\w+=\S*\s+)*(?:(?:\S*/)?" + SHELL_TOKEN + r"\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*c\s+[\"']?(?:\$\(|`)"
-                             r"|(?:\S*/)?" + SHELL_TOKEN + r"\s+(?:-[A-Za-z]+\s+)*<\(|eval\s+[\"']?(?:\$\(|`)|(?:source|\.)\s+<\()\s*(?:curl|wget)\b", re.M)
+                             r"|(?:\S*/)?" + SHELL_TOKEN + r"\s+(?:-[A-Za-z]+\s+)*<\(|eval\s+[\"']?(?:\$\(|`)|(?:source|\.)\s+<\()\s*(?:curl|wget)\b"
+                             r"|(?:^|[\s;&|(])(?:\S*/)?" + SHELL_TOKEN + r"\s+<<<\s*[\"']?(?:\$\(|`)\s*(?:curl|wget)\b", re.M)
+# the same pipe with something in between: other stages (`| gunzip | sh`), a wrapper (`| sudo -E bash -`, `| env V=1 bash`),
+# a path (`| /bin/bash`). `sh -c '…'` and a named script (`| python3 parse.py`) read the download as data and are left out.
+_RUN_BY = r"(?:(?:\S*/)?(?:sudo|env|nohup|time|command|exec|nice)(?:\s+-[A-Za-z]+)*\s+|\w+=\S*\s+)*(?:\S*/)?"
+DOWNLOAD_PIPE_RE = re.compile(r"(?:curl|wget|iwr)\b[^\n|]*\|&?(?:(?:[^|\n;&]|>&)*\|&?)*\s*" + _RUN_BY + r"(?:" + SHELL_TOKEN + r"(?![\w-])(?!\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*c\b)"
+                              r"|(?:python3?|node|perl|ruby|(?:uv|bun|deno)\s+run(?=\s+-(?:\s|$)))(?=\s*(?:-\s*)?(?:$|[;&|)\n])))")
+# a repository made public through a JSON body: `gh api … --input`, or curl on the GitHub API's repository addresses
+PUBLIC_BODY_RE = re.compile(r"[\"']private\\?[\"']\s*:\s*false|[\"']visibility\\?[\"']\s*:\s*\\?[\"']public")
+BODY_SENDER_RE = re.compile(r"\bgh\s+api\b[^\n]*--input\b|\bcurl\b(?=[^\n]*api\.github\.com/(?:repos|user/repos|orgs/[^/\s]+/repos)\b)(?=[^\n]*\s(?:-d|--data(?:-raw|-binary)?|--json)\b)")
 SHELL_ARG_RE = re.compile(r"(?:(?:^|[\s;&|(])(?:\S*/)?" + SHELL_TOKEN + r"\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*c|\beval)\s+(\"[^\"]*\"|'[^']*')")
+
+
+ADD_ALL_REASON = ("⛔ git add -A / . / --all. Incident: with several sessions in one checkout it swept another session's "
+                  "half-written untracked files into this commit. Use `git add -- <named paths>`; run `git status --porcelain` first if unsure.")
 
 
 def strip_heredocs(cmd):
@@ -1756,7 +1769,7 @@ def rm_builtin(tok, cwd):
     variable other than $HOME or $PWD is unknown and is not judged. `cwd` is the folder the rm runs in: the session's,
     or the last `cd` before it in the same command (see rm_cwd)."""
     home = os.path.realpath(os.path.expanduser("~"))
-    t, glob = tok, False
+    t, glob = re.sub(r"/(?:\.\*|\{\*,\.\*\}|\{\.\*,\*\})$", "/*", tok), False   # ~/.* and ~/{*,.*} empty the folder as ~/* does
     if t == "*" or t.endswith("/*"):
         t, glob = (t[:-1] or "./"), True
     t = re.sub(r"^\$\{(HOME|PWD)(?::?[-?+=][^}]*)?\}", lambda m: "$" + m.group(1), t)   # ${HOME}, ${HOME:?}, ${HOME:-x} all expand to it
@@ -1983,7 +1996,7 @@ def branch_executable(cmd, depth=0):
 
 
 def check(cmd, cwd, cfg):
-    cmd_s = strip_heredocs(cmd)
+    cmd_s = strip_heredocs(cmd).replace("\\\n", "")   # a backslash at the line end continues the command on the next line
     subs = re.findall(r"\$\([^()]*\)|`[^`]*`", cmd_s)
     # a quoted string handed to a shell (`bash -c '…'`, `sh -lc "…"`, `eval '…'`) is a command, not data: keep it too
     shell_args = [m.group(1)[1:-1] for m in SHELL_ARG_RE.finditer(cmd_s)]
@@ -2000,12 +2013,16 @@ def check(cmd, cwd, cfg):
 
     # 2 git add -A / . / --all / * — incident: a parallel session's half-written untracked files were swept into someone else's commit
     if cfg["add_all"] != "off" and re.search(r"\bgit\b[^\n;&|]*\badd\b[^\n;&|]*(\s-[a-zA-Z]*A[a-zA-Z]*\b|--all\b|\s(?:\.|\.\.|\./|\.\./|:/|\*)(?=\s|$|[;&|)]))", bare):
-        decide(cfg["add_all"], "⛔ git add -A / . / --all. Incident: with several sessions in one checkout it swept another session's "
-                               "half-written untracked files into this commit. Use `git add -- <named paths>`; run `git status --porcelain` first if unsure.")
+        decide(cfg["add_all"], ADD_ALL_REASON)
+
+    # the same with the path in quotes or written another way, and `git stage`, git's other name for `git add`
+    if cfg["add_all"] != "off" and re.search(r"\bgit(?:\s+-[Cc]\s+\S+)*\s+(?:add|stage)\s(?:[^\n;&|]*\s)?(?:-[a-zA-Z]*A[a-zA-Z]*|--all|\.|(?:\./)+\.?|:/?|\*|\$(?:PWD|\{PWD\})/?)(?=\s|$|[;&|)])", bare_p):
+        decide(cfg["add_all"], ADD_ALL_REASON)
 
     # 3 repository made public — incident: a page describing an internal system went public without anyone deciding it should
-    if re.search(r"\bgh\b[^\n]*\b(repo\s+create|repo\s+edit)\b[^\n]*(--public|--visibility[\s=]+public)", bare_p) \
-       or re.search(r"\bgh\s+api\b[^\n]*(?:private[^\n]*false|visibility[\"'=:\s]+public)", cmd_s):
+    if re.search(r"\bgh\b[^\n]*\b(repo\s+create|repo\s+new|repo\s+edit)\b[^\n]*(--public|--visibility[\s=]+public)", bare_p) \
+       or re.search(r"\bgh\s+api\b[^\n]*(?:private[^\n]*false|visibility[\"'=:\s]+public)", cmd_s) \
+       or (BODY_SENDER_RE.search(cmd_s) and PUBLIC_BODY_RE.search(cmd)):
         decide("ask", "🚨 this makes a repository public. Incident: an internal document went public because nobody was asked. "
                       "Publishing publishes the whole history. Has a human seen the content and said yes?")
 
@@ -2022,13 +2039,13 @@ def check(cmd, cwd, cfg):
     #   'curl | sh' attack chain
     if re.search(r"(?:curl|wget|iwr)\b[^\n|]*\|\s*(?:sudo\s+)?" + SHELL_TOKEN + r"\b", bare) \
        or re.search(r"(?:curl|wget)\b[^\n|]*\|\s*(?:python3?|node|perl|ruby)\b(?!\s+-(?:c|e|m|n|p|E)\b)", bare) \
-       or DOWNLOAD_ARG_RE.search(cmd_s):
+       or DOWNLOAD_PIPE_RE.search(bare) or DOWNLOAD_ARG_RE.search(cmd_s):
         decide("ask", "🚨 downloaded content run straight in a shell/interpreter (a pipe, or `sh -c \"$(curl …)\"`). Save it to a file, read it, report what it is "
                       "and where it came from — do not run it blind.")
 
     # 6 recursive rm on the home folder, the filesystem root, a folder above home, or the current folder (on with no
     #   config); and on a project-level path (depth ≤ 2) under a configured root. No recorded incident here; irreversible.
-    for m in re.finditer(r"(?:^|[\s;&|(])rm\s+([^\n;&|]*)", bare_p):
+    for m in re.finditer(r"(?:^|[\s;&|(])(?:\\|/(?:usr/)?bin/)?rm\s+([^\n;&|]*)", bare_p):
         here = rm_cwd(bare_p[:m.start() + 1], cwd)
         for tok in rm_targets(m.group(1)):
             what = rm_builtin(tok, here)

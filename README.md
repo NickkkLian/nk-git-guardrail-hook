@@ -50,6 +50,8 @@ Three of its seven rules. The first two look at the repository, not at the comma
 
 [cc-safety-net](https://github.com/kenryu42/claude-code-safety-net), a better-known hook, blocks more commands than this one; its blocked-commands page, as read on 2026-09-30, lists none of these three. Its code was not read, it was not installed or run, and no other hook was compared: see [Next to cc-safety-net and permissions.deny](#next-to-cc-safety-net-and-permissionsdeny).
 
+**How the other five rules were checked (0.1.10).** On 2026-12-24, 207 commands written by rule before the code was read: 148 that do what a rule stops, in spellings `git`, `gh`, `rm` or the shell accept, and 59 near neighbours that do not. 0.1.9 let 35 of the 148 through, among them a `gh repo create … --public` split over lines with a backslash, a JSON body with `"private": false`, and `curl … | sudo -E bash -`. 0.1.10 lets 2 through (see [Limits](#limits)). Both stop the same 6 of the 59 harmless ones. On the author's own Claude Code history (session files touched in the last 30 days, 123,460 shell commands, these five rules only) 0.1.10 steps in on 6 more commands than 0.1.9 (725 against 719); all 6 were API calls to create a public repository. The commands were written and run by the same AI agent that wrote the fix.
+
 **The author's own 30 days.** `replay.py --summary` of 0.1.9 on the author's Claude Code history, 2026-10-14: of 67,467 shell commands, the hook would have stepped in on 224. 0.1.8, run on the same history at the same time, would have stepped in on 123 of 67,467, so 0.1.9 steps in about 1.8 times as often. Most of the difference is the pushes 0.1.9 could not work out and asks about as "not judged": 109, 33 of them because the folder is written as a shell expansion (`git -C "$DIR" push`, `cd "$DIR" && git push`), which the hook does not resolve; 0.1.8 had no such answer. The rest: 71 `git add -A` or `git add .` (a house rule for a checkout that several sessions share; 0.1.8: 71), 10 pushes from a branch behind its remote (0.1.8: 18), 28 downloads run straight in a shell (0.1.8: 28), 6 force pushes (0.1.8: 6), and no mass-deletion push in either count. The push counts judge each repository as it is today against its remote as of its last fetch, not as it was when the push happened, so read them as rough. The same command counts your own history before you install anything.
 
 ![nk-git-guardrail-hook](https://raw.githubusercontent.com/NickkkLian/nickkk-skills/main/gallery/social/nk-git-guardrail-hook.png)
@@ -127,7 +129,7 @@ The demo above is a rendering of an earlier run and cuts its longest lines short
 - Ask by default; deny only where the agent can fix its own command; fail-open when the hook breaks.
 - `replay.py --summary` is the first look, before you install anything: one screen that says, for each rule, how many of your own shell commands from the last 30 days the hook would have refused or asked about, with one of those commands as an example and a plain 0 where the rule never fired. It reaches no network: the two push rules are judged against each remote as of your last fetch, and the screen says so. `--summary --fetch` asks the remotes first (one remote-name lookup per selected remote in each repository a past push names, then one narrow fetch per compared destination). Not-judged asks are counted once and split by reason; missing recorded or resolved folders are reported separately as unable to replay. `--demo` prints the same screen from an invented history and reads nothing of yours.
 - `replay.py` without `--summary` prints the full allow, ask and deny distribution with samples, so a rule is tuned on evidence.
-- `--try "<command>"` shows the decision; `--selftest` runs the original 110 samples plus eight quick push-line checks (it prints its time). `--selftest-full` adds all push/projection/review regressions and the hanging-child case; allow several minutes.
+- `--try "<command>"` shows the decision; `--selftest` runs the 150 samples plus eight quick push-line checks (it prints its time). `--selftest-full` adds all push/projection/review regressions and the hanging-child case; allow several minutes.
 
 The full procedure, the boundaries and where the rules came from are in [SKILL.md](SKILL.md).
 
@@ -243,7 +245,7 @@ python3 scripts/replay.py --selftest
 The first and last self-tests print:
 
 ```text
-✔ guardrail selftest: 110 samples (ask 58 / deny 14 / allow 38) · 7 of 7 rules on with no config file
+✔ guardrail selftest: 150 samples (ask 79 / deny 20 / allow 51) · 7 of 7 rules on with no config file
 replay selftest · 17/17 passed
 ```
 
@@ -260,6 +262,8 @@ a break-check script broke each script on purpose in a sandbox copy:
 
 The unmutated control stayed green every time. Only lines that record a finding, raise, or return a failing exit code
 were broken.
+The forms added in 0.1.10 were broken one at a time on 2026-12-24 (8 breaks): each turned the self-test red, and the unmutated control stayed green.
+
 This shows those lines are covered. It does not show that nothing else can fail.
 
 ## Limits
@@ -268,6 +272,7 @@ This shows those lines are covered. It does not show that nothing else can fail.
 - Seven rules, not a full safety net. `git reset --hard`, `git clean -f`, `git checkout -- .` and `git branch -D` are allowed: none has an incident behind it here. [cc-safety-net](https://github.com/kenryu42/claude-code-safety-net) blocks those and many more, for more agents; the two can run side by side.
 - Rule 6 asks about four targets with no config: the home folder, the filesystem root, a folder above home, and `.` or `..`. It does not ask about a folder inside home (`~/Documents`), a bare `*` in an ordinary folder, or a project folder, unless `protected_roots` names it. cc-safety-net asks about every recursive `rm` outside the working directory.
 - The two push rules (behind the remote, mass deletion) in 0.1.9, in short. They judge the branch the push would send against the branch it would update, and they read the rest of the command line for a commit and for files removed before it. Where they cannot work the push out (an address that matches no configured remote, a commit id as the source, an earlier `git pull` or `git merge` not joined to the push by `&&`, a folder written as a shell expansion), they ask and say "not judged" instead of giving a count. A push that is itself hidden behind `eval`, a variable, `$(which git)` or text piped into a shell is asked about the same way. A wipe can still pass silently when the files are removed before the commit by something the hook does not simulate: a script (`python3 -c`, `perl -e`), another program (`mv`, `trash`), Git plumbing (`git read-tree`, `git update-index --force-remove`), an `rm` behind `eval`, a variable, `bash -c`, `sh -c` (also through `find -exec` or `xargs`), `env -S`, `env -C` or an unknown wrapper such as `doas`, or a target written with braces or in different letter case. A target reached through a symbolic link was not tested on this version. The supported forms, one by one, are in [the reference](references/settings.md#push-resolution-and-limits).
+- Known misses of the command-text rules in 0.1.10: `git add '*'` with the star in single quotes, and a download piped into a subshell (`curl … | (cd /tmp && sh)`). Known needless stops: `git add -A <folder>`, `git rm -r --cached .`, `curl … | perl -ne '…'`, and `gh api` reads that filter on `private==false` or `visibility=public`.
 - Only Bash. A malicious file written with an editor tool and run some other way is not seen.
 - Targets passed through variables other than `$HOME` and `$PWD` (`R=~/projects/app; rm -rf $R`) and heredoc bodies fed to python/node that shell out. Real isolation is a sandbox; this hook removes the most common step.
 - It reads the command, not the files the command runs. A download saved first and run second (`curl -o i.sh …; sh i.sh`) is two ordinary commands to it, and `python3 -c "$(curl …)"` is not matched (only the shell forms are).
