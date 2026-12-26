@@ -53,23 +53,206 @@ def decide(decision, reason):
 
 HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_]\w*)\1")
 SHELL_TOKEN = r"(?:ba|z|d|da|k|c|tc|fi)?sh"
-SHELL_CONSUMER_RE = re.compile(r"(?:^|[\s;&|(`$'\"])(?:\S*/)?" + SHELL_TOKEN + r"\b|(?:\bsource|(?:^|[\s;&|])\.)\s+/dev/stdin|\beval\b|\bssh\b|\$SHELL\b")
+SHELL_CONSUMER_RE = re.compile(r"(?:^|[\s;&|(`$'\"])(?:[^\s;&|(`$'\"]*/)?" + SHELL_TOKEN + r"\b|(?:\bsource|(?:^|[\s;&|])\.)\s+/dev/stdin|\beval\b|\bssh\b|\$SHELL\b")
 
 
+# A pattern of the shape A[^\n]*B[^\n]*C, or a repeated part whose first characters its neighbour also accepts, takes
+# quadratic to exponential time on a crafted command, and a hook that runs out of time stops nothing. So: a path may not
+# contain the characters that can stand before it, "A, later B" is asked with in_order(), and pipes are read word by word.
 # the usual install line: sh -c "$(curl -fsSL …)", bash <(curl …), eval "$(wget -qO- …)". The shell must stand where a
 # command starts (line start, after ; & | ( or sudo, or after VAR=value words), so prose that quotes the line is not matched.
-DOWNLOAD_ARG_RE = re.compile(r"(?:^|[;&|(]|\bsudo\s)\s*(?:\w+=\S*\s+)*(?:(?:\S*/)?" + SHELL_TOKEN + r"\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*c\s+[\"']?(?:\$\(|`)"
-                             r"|(?:\S*/)?" + SHELL_TOKEN + r"\s+(?:-[A-Za-z]+\s+)*<\(|eval\s+[\"']?(?:\$\(|`)|(?:source|\.)\s+<\()\s*(?:curl|wget)\b"
-                             r"|(?:^|[\s;&|(])(?:\S*/)?" + SHELL_TOKEN + r"\s+<<<\s*[\"']?(?:\$\(|`)\s*(?:curl|wget)\b", re.M)
-# the same pipe with something in between: other stages (`| gunzip | sh`), a wrapper (`| sudo -E bash -`, `| env V=1 bash`),
-# a path (`| /bin/bash`). `sh -c '…'` and a named script (`| python3 parse.py`) read the download as data and are left out.
-_RUN_BY = r"(?:(?:\S*/)?(?:sudo|env|nohup|time|command|exec|nice)(?:\s+-[A-Za-z]+)*\s+|\w+=\S*\s+)*(?:\S*/)?"
-DOWNLOAD_PIPE_RE = re.compile(r"(?:curl|wget|iwr)\b[^\n|]*\|&?(?:(?:[^|\n;&]|>&)*\|&?)*\s*" + _RUN_BY + r"(?:" + SHELL_TOKEN + r"(?![\w-])(?!\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*c\b)"
-                              r"|(?:python3?|node|perl|ruby|(?:uv|bun|deno)\s+run(?=\s+-(?:\s|$)))(?=\s*(?:-\s*)?(?:$|[;&|)\n])))")
-# a repository made public through a JSON body: `gh api … --input`, or curl on the GitHub API's repository addresses
+_PATH = r"(?:[^\s;&|(]*/)?"
+DOWNLOAD_ARG_RE = re.compile(r"(?:^[ \t]*|(?:[;&|(]|(?<![^\s;&|(\"'`])(?:/usr/bin/)?sudo\s)\s*)(?:\w+=(?:[^\s;&|()\"'`]|\"[^\"\s]*\"|'[^'\s]*'|`[^`\s]*`|\$\([^\s;&|()]*\))*[ \t]+)*(?:" + _PATH + SHELL_TOKEN + r"\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*c\s+[\"']?(?:\$\(|`)"
+                             r"|" + _PATH + SHELL_TOKEN + r"\s+(?:-[A-Za-z]+\s+)*<\(|eval\s+[\"']?(?:\$\(|`)|(?:source|\.)\s+<\()\s*(?:curl|wget)\b"
+                             r"|(?:^|[\s;&|(])" + _PATH + SHELL_TOKEN + r"\s+<<<\s*[\"']?(?:\$\(|`)\s*(?:curl|wget)\b", re.M)
+SHELL_ARG_RE = re.compile(r"(?:(?:^|[\s;&|(])" + _PATH + SHELL_TOKEN + r"\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*c|\beval)\s+(\"(?:[^\"\\]|\\.)*\"|'[^']*')", re.S)
+SUBSTITUTION_RE = re.compile(r"\$\([^()]*\)|`[^`]*`")
+# a repository made public through a JSON body: `gh api … --input`, or curl on the GitHub API. Only the addresses that hold
+# a repository's own settings count (repos/o/r, user/repos, orgs/o/repos, repos/o/r/generate), not repos/o/r/issues.
 PUBLIC_BODY_RE = re.compile(r"[\"']private\\?[\"']\s*:\s*false|[\"']visibility\\?[\"']\s*:\s*\\?[\"']public")
-BODY_SENDER_RE = re.compile(r"\bgh\s+api\b[^\n]*--input\b|\bcurl\b(?=[^\n]*api\.github\.com/(?:repos|user/repos|orgs/[^/\s]+/repos)\b)(?=[^\n]*\s(?:-d|--data(?:-raw|-binary)?|--json)\b)")
-SHELL_ARG_RE = re.compile(r"(?:(?:^|[\s;&|(])(?:\S*/)?" + SHELL_TOKEN + r"\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*c|\beval)\s+(\"[^\"]*\"|'[^']*')")
+_REPO_ADDRESS = (r"[\s\"'/](?:repos/(?:\$\{?\w+\}?|(?!\$\{?\w+\}?/(?:issues|pulls|labels|releases|dispatches|deployments|statuses|contents|actions|hooks|git)\b)"
+                 r"[^/\s\"']+/[^/\s\"'?]+(?:/generate)?)|user/repos|orgs/[^/\s\"']+/repos)/?(?=[\s\"'?]|$)")
+BODY_FILE_RE = re.compile(r"(?:--input[\s=]+|\s(?:-d|--data(?:-raw|-binary)?|--json)[\s=]*[\"']?@)[\"']?([^\s\"']+)")
+
+
+def in_order(text, stops, *parts):
+    """True when the patterns `parts` match one after the other inside one piece of text between two `stops` characters.
+    The same answer as part[^stops]*part[^stops]*part, in linear time: the earliest match of each part leaves the most room."""
+    for piece in re.split("[" + stops + "]", text):
+        at = 0
+        for part in parts:
+            m = re.compile(part).search(piece, at)
+            if not m: break
+            at = m.end()
+        else: return True
+    return False
+
+
+def mentions_push(text):
+    return in_order(text, r"\n", r"\bgit\b", r"\bpush\b")
+
+
+def body_makes_public(cmd, cmd_s):
+    """A JSON body in this command that makes a repository public, sent to an address that holds repository settings."""
+    if not PUBLIC_BODY_RE.search(cmd): return False
+    for line in cmd_s.split("\n"):
+        gh = in_order(line, r"\n", r"\bgh\s+api\b", r"--input\b") and in_order(line, r"\n", r"\bgh\s+api\b", _REPO_ADDRESS)
+        curl = in_order(line, r"\n", r"\bcurl\b", r"api\.github\.com(?=" + _REPO_ADDRESS + ")") and in_order(line, r"\n", r"\bcurl\b", r"\s(?:-d|--data(?:-raw|-binary)?|--json)\b")
+        sent = BODY_FILE_RE.search(line)
+        # a body file that this command does not name a second time was not written here: the text found belongs to something else
+        if (gh or curl) and not (sent and sent.group(1) != "-" and cmd.count(os.path.basename(sent.group(1))) < 2): return True
+    return False
+
+
+# --- a small shell reader for rules 2 and 7: words, pipes and groups, in one pass over the text ---
+COMMAND_TOKEN_RE = re.compile(r"""(?P<comment>(?<![^\s;&|()])\#[^\n]*)|(?P<op>\|\||&&|\|&|[;|()\n]|&(?!>))
+    |(?P<word>(?:[^\s;&|()<>"'\\]|\\.|"[^"\\]*(?:\\.[^"\\]*)*"|'[^']*'|&>|[<>]&|>\||[<>"'\\])+)""", re.S | re.X)
+QUOTED_RE = re.compile(r'\\(.)|"(?:[^"\\]|\\.)*"|\'[^\']*\'', re.S)      # group 1: an escaped character, kept
+SINGLE_QUOTED_RE = re.compile(r"\\.|\"[^\"\\]*(?:\\.[^\"\\]*)*\"|(?<![^\s;&|()])#[^\n]*|('[^']*')", re.S)
+REDIRECT_RE = re.compile(r"\d*(?:&>+|[<>]+[&|]?)")
+GROUP_OPEN, GROUP_CLOSE = {"{", "if", "for", "while", "until", "case"}, {"}", "fi", "done", "esac"}
+STDIN_NAMES = {"-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"}
+# wrappers that run the command after them, with the option letters (and long options) that take a value
+RUNNERS = {"sudo": "ughpCDRTU", "doas": "uC", "env": "uCP", "nice": "n", "timeout": "sk", "time": "of", "exec": "a", "stdbuf": "ioe",
+           "caffeinate": "tw", "nohup": "", "command": ""}
+RUNNER_LONG = {"--user", "--group", "--host", "--prompt", "--chdir", "--unset", "--adjustment", "--signal", "--kill-after", "--output", "--format"}
+# interpreters: (name, letters after which the program is not read from stdin, letters that take the next word, letters whose value is glued on)
+INTERPRETERS = ((SHELL_TOKEN, "n", "oO", ""), (r"python[\d.]*", "cm", "WXQ", ""), (r"node", "epc", "rC", ""),
+                (r"perl[\d.]*", "eE", "", "MmIiFCDxV"), (r"ruby[\d.]*", "e", "rI", "iFCKETWx"))
+
+
+def unquoted(word):
+    return re.sub(r"[\"'\\]", "", word)
+
+
+def simple_commands(text, fed=False):
+    """Yield (words, fed) for every simple command. `fed`: its standard input comes from curl or wget, directly, through
+    other stages, or because it stands in a group that a download is piped into. `||`, `&&`, `;` and a new line end a pipe."""
+    words, out, stack = [], False, []        # out: this command's output holds a download
+    base, seen, last = fed, False, ""        # base: what the commands of this group read; seen: the group downloaded something
+    for m in COMMAND_TOKEN_RE.finditer(text):
+        t, kind = m.group(), m.lastgroup
+        if kind == "comment": continue
+        opens = t == "(" or (not words and t in GROUP_OPEN)
+        closes = stack and (t == ")" and stack[-1][0] == "(" or not words and t in GROUP_CLOSE and stack[-1][0] != "(")
+        if opens:
+            stack.append((t, words, fed, out, base, seen))
+            if t == "(" and words and words[-1].endswith("$"): fed = False      # $(…) does not read the pipe
+            words, out, base, seen = [], False, fed, False
+        elif closes:
+            if words: yield words, fed
+            inside = seen or fed or out
+            _, words, fed, out, base, seen = stack.pop()
+            out = out or inside
+            if last == "(" and len(words) == 1: words = []                      # name() starts a function
+        elif kind == "word":
+            if words or t not in ("do", "then", "else", "elif", "!"):
+                words.append(t); out = out or bool(re.search(r"(?:curl|wget|iwr)\b", QUOTED_RE.sub(r"\1", t)))
+        elif t == "\n" and last in ("|", "|&"): continue
+        else:
+            if words and not (t == ")" and stack and stack[-1][0] == "case"): yield words, fed      # `x)` in a case is a pattern
+            if t in ("|", "|&"): fed = fed or out
+            else: seen, fed = seen or fed or out, base
+            words, out = [], False
+        last = t
+    if words: yield words, fed
+
+
+def option_width(option, letters):
+    """2 when this option takes the next word as its value, else 1."""
+    if option.startswith("--"): return 2 if option in RUNNER_LONG else 1
+    at = next((n for n, c in enumerate(option) if n and c in letters), 0)
+    return 2 if at and at == len(option) - 1 else 1
+
+
+def unwrap(words):
+    """The words from the program that really runs: without VAR=value, redirections and wrappers such as `sudo -u root`."""
+    i = 0
+    while i < len(words):
+        w = unquoted(words[i]); name = os.path.basename(w); redirect = REDIRECT_RE.match(w)
+        if re.match(r"\w+\+?=", w): i += 1
+        elif redirect: i += 2 if redirect.end() == len(w) else 1
+        elif name in RUNNERS:
+            i += 1
+            while i < len(words) and unquoted(words[i]).startswith("-"):
+                if name == "command" and words[i] in ("-v", "-V"): return []
+                i += option_width(unquoted(words[i]), RUNNERS[name])
+            if name == "timeout": i += 1
+        else: break
+    return words[i:]
+
+
+def stdin_is_program(words):
+    """True when this command runs what it reads on standard input. A named script, `-c '…'`, `-m module` and `bash -n` do not."""
+    words, i = unwrap(words), 0
+    raw = []
+    while i < len(words):
+        redirect = REDIRECT_RE.match(words[i])
+        if redirect:
+            whole = redirect.end() == len(words[i])
+            source = "".join(words[i+1:i+2]) if whole else words[i][redirect.end():]
+            if "<" in redirect.group() and source not in STDIN_NAMES: return False      # it reads a file or a heredoc, not the pipe
+            i += 2 if whole else 1
+        else: raw.append(words[i]); i += 1
+    if not raw: return False
+    args = [unquoted(w) for w in raw]
+    name, args, raw = os.path.basename(args[0]), args[1:], raw[1:]
+    if name in ("uv", "bun", "deno"):
+        return args[:1] == ["run"] and next((a for a in args[1:] if a == "-" or not a.startswith("-")), "") == "-"
+    if name in ("source", "."): return args[:1] == ["/dev/stdin"]
+    found = next((x for x in INTERPRETERS if re.fullmatch(x[0], name)), None)
+    if not found: return False
+    shell, (_, data, value, glued) = found is INTERPRETERS[0], found
+    i = 0
+    while i < len(args):
+        a = args[i]; i += 1
+        if a in STDIN_NAMES: return True
+        if a == "--": return i == len(args) or args[i] in STDIN_NAMES
+        if a[:1] not in ("-", "+"): return False                                # a named script
+        if a.startswith("--"):
+            if a.split("=")[0] in ("--eval", "--print", "--version", "--help"): return False
+            i += a in ("--rcfile", "--init-file", "--require", "--import"); continue
+        for n, c in enumerate(a[1:], 2):
+            if shell and c == "s": return True
+            if shell and c == "c":                                              # the string runs: does something in it run the download?
+                script = raw[i] if i < len(raw) else "$"
+                script = script[1:-1] if script[:1] in ("'", '"') else script
+                return script == "$" or bool(re.match(r"\s*(?:eval\s+\\?\"?)?(?:\$\(|`)\s*(?:cat\b|<)", script)) or runs_download(script, True)
+            if c in data: return False
+            if c in value: i += n == len(a)
+            if c in value or c in glued: break
+    return True
+
+
+def runs_download(text, fed=False):
+    return any(f and stdin_is_program(words) for words, f in simple_commands(text, fed))
+
+
+def command_texts(text):
+    """The text, and the commands inside it that a flat reading would take for data: $(…), `…`, and strings given to a shell."""
+    texts = {text: None}; todo = [text]
+    for t in todo:
+        live = SINGLE_QUOTED_RE.sub(lambda m: m[0] if m[1] is None else " ", t)          # nothing expands inside '…'
+        inner = [m[2:-1] if m[0] == "$" else m[1:-1] for m in SUBSTITUTION_RE.findall(live)]
+        inner += [re.sub(r"\\([\"\\$`])", r"\1", m[1:-1]) if m[0] == '"' else m[1:-1] for m in SHELL_ARG_RE.findall(t)]
+        for new in inner:
+            if new not in texts: texts[new] = None; todo.append(new)
+    return todo
+
+
+def adds_everything(args):
+    """The arguments of a `git add` that stage the whole folder: -A, --all, ., ./, .., :/, *, $PWD."""
+    return any(a == "--all" or "A" in a and re.fullmatch(r"-[A-Za-z]+", a) or re.fullmatch(r"\.\.?|(?:\./)+\.?|\.\./|:/?|\*|\$(?:PWD|\{PWD\})/?", a) for a in args)
+
+
+def git_words(words):
+    """The words after `git` and its global options (-C dir, -c key=value, --no-pager), or [] when this is not git."""
+    words = [unquoted(w) for w in unwrap(words)]
+    if not words or os.path.basename(words[0]) != "git": return []
+    i = 1
+    while i < len(words) and words[i].startswith("-"):
+        i += 2 if words[i] in ("-C", "-c", "--git-dir", "--work-tree", "--namespace") else 1
+    return words[i:]
 
 
 ADD_ALL_REASON = ("⛔ git add -A / . / --all. Incident: with several sessions in one checkout it swept another session's "
@@ -80,16 +263,17 @@ def strip_heredocs(cmd):
     """Remove heredoc bodies (they are data fed to a program) unless a shell consumes them. The opening line is kept
     whole — `<<'MSG' && git push --force` must still be seen — and a heredoc with no terminator is not a heredoc."""
     lines, out, i = cmd.split("\n"), [], 0
+    final = {line.strip(): n for n, line in enumerate(lines)}       # the last line that could end each heredoc
     while i < len(lines):
         line = lines[i]
         m = HEREDOC_RE.search(line)
         if not m:
             out.append(line); i += 1; continue
         term, j = m.group(2), i + 1
-        while j < len(lines) and lines[j].strip() != term:
-            j += 1
-        if j >= len(lines) or SHELL_CONSUMER_RE.search(line):
+        if final.get(term, 0) <= i or SHELL_CONSUMER_RE.search(line):
             out.append(line); i += 1; continue
+        while lines[j].strip() != term:
+            j += 1
         out.append(line); out.append("HEREDOC_BODY_STRIPPED"); i = j + 1
     return "\n".join(out)
 
@@ -1123,19 +1307,19 @@ def shell_segments(cmd, controls=False, redirects=False):
             if quote:
                 if ch == quote: quote = ""
             elif ch in "\"'": quote = ch
-            elif ch.isspace() or operators.match(cmd, i): break
+            elif ch.isspace() or ch in ";&|()<>\n": break
             i += 1
         if quote: raise PushNotJudged("shell quoting could not be parsed")
-        raw = cmd[start:i]
-        encoded = raw
-        for n, (begin, end, part) in reversed(list(enumerate(opaque))):
-            encoded = encoded[:begin] + f"\0PUSH_SUB_{n}\0" + encoded[end:]
-        try: text = shlex.split(encoded)[0]
-        except (ValueError, IndexError): raise PushNotJudged("shell quoting could not be parsed") from None
-        for n, (_, _, part) in enumerate(opaque):
-            if part in ("$(git branch --show-current)", "$(git rev-parse --abbrev-ref HEAD)"):
-                part = _CURRENT_BRANCH
-            text = text.replace(f"\0PUSH_SUB_{n}\0", part)
+        raw = text = cmd[start:i]
+        if any(c in raw for c in "\"'\\"):      # nothing quoted or escaped: the word is its own text
+            encoded, at = [], 0
+            for n, (begin, end, part) in enumerate(opaque):
+                encoded += [raw[at:begin], f"\0PUSH_SUB_{n}\0"]; at = end
+            try: text = shlex.split("".join(encoded) + raw[at:])[0]
+            except (ValueError, IndexError): raise PushNotJudged("shell quoting could not be parsed") from None
+            text = re.sub("\0PUSH_SUB_(\\d+)\0", lambda m: opaque[int(m[1])][2], text)
+        for branch_name in ("$(git branch --show-current)", "$(git rev-parse --abbrev-ref HEAD)"):
+            if any(part == branch_name for _, _, part in opaque): text = text.replace(branch_name, _CURRENT_BRANCH)
         tokens.append((text, start, i, raw in ("{", "}"), raw))
     cleaned, i = [], 0
     while i < len(tokens):
@@ -1554,7 +1738,7 @@ def push_signatures(repo, words):
 def judge_push_line(executable, cwd, cfg):
     if getattr(executable, "potential_sender", False) and getattr(executable, "expansion_error", None):
         decide("ask", f"⛔ this push was not judged by the two branch push rules: {executable.expansion_error}.")
-    if not re.search(r"\bgit\b|\$[^\n;&|]*\bpush\b", executable): return
+    if not re.search(r"\bgit\b", executable) and not in_order(executable, r"\n;&|", r"\$", r"\bpush\b"): return
     here, stack, subshells, events, path_error, env_error = cwd, [], [], [], "", ""
     variables = {"HOME": os.path.expanduser("~"), "PWD": cwd}
     chain, previous, assignment_safe, uncertain_control = 0, "", False, 0
@@ -1693,8 +1877,7 @@ def judge_push_line(executable, cwd, cfg):
                         continue
                 # Scalar resolution must not bypass command-text priorities that saw the original spelling.
                 if subcommand == "add" and cfg["add_all"] != "off" and any(t[0] != o[0] or len(o)>5 and o[5] for t,o in zip(tokens,original)):
-                    if any(a in ("--all", ".", "..", "./", "../", ":/", "*") or
-                           re.fullmatch(r"-[A-Za-z]*A[A-Za-z]*", a) for a in words):
+                    if adds_everything(words):
                         decide(cfg["add_all"], "⛔ git add -A / . / --all. A resolved shell argument stages everything; use `git add -- <named paths>` so another session's files are not swept into this commit.")
                 if subcommand in HEAD_MUTATIONS:
                     events.append((repo, subcommand, words, error))
@@ -1750,16 +1933,16 @@ def rm_targets(args):
     return out if rec else []
 
 
-def rm_cwd(before, cwd):
-    """the folder an rm runs in: the last `cd <dir>` that stands before it in the same command, else the session's cwd.
-    `cd` alone and `cd ~` go home; a cd through any other variable is unknown and leaves the folder as it was."""
-    for raw in reversed(re.findall(r"(?:^|[\s;&|(])cd(?:[ \t]+([^\s;&|)]+))?[ \t]*(?:;|&&|\|\||\n)", before)):
-        d = re.sub(r"^\$\{(HOME)(?::?[-?+=][^}]*)?\}", r"$\1", raw or "~")
+def rm_folders(text, cwd):
+    """(position, folder) for each place from which an rm runs in another folder: the session's cwd at first, then after
+    every `cd <dir>`. `cd` alone and `cd ~` go home; a cd through any other variable is unknown and changes nothing."""
+    folders = [(0, cwd)]
+    for m in re.finditer(r"(?:^|[\s;&|(])cd(?:[ \t]+([^\s;&|)]+))?[ \t]*(?:;|&&|\|\||\n)", text):
+        d = re.sub(r"^\$\{(HOME)(?::?[-?+=][^}]*)?\}", r"$\1", m.group(1) or "~")
         d = os.path.expanduser("~") + d[5:] if d == "$HOME" or d.startswith("$HOME/") else d
-        if "$" in d or d == "-":
-            continue
-        return os.path.normpath(os.path.join(cwd, os.path.expanduser(d)))
-    return cwd
+        if "$" not in d and d != "-":
+            folders.append((m.end(), os.path.normpath(os.path.join(cwd, os.path.expanduser(d)))))
+    return folders
 
 
 def rm_builtin(tok, cwd):
@@ -1767,7 +1950,7 @@ def rm_builtin(tok, cwd):
     Built in: the home folder, the filesystem root, any folder above home, and the current folder or its parent written
     as `.` or `..`. A trailing `/*` (or a bare `*`) counts as the folder it empties. A target that goes through any
     variable other than $HOME or $PWD is unknown and is not judged. `cwd` is the folder the rm runs in: the session's,
-    or the last `cd` before it in the same command (see rm_cwd)."""
+    or the last `cd` before it in the same command (see rm_folders)."""
     home = os.path.realpath(os.path.expanduser("~"))
     t, glob = re.sub(r"/(?:\.\*|\{\*,\.\*\}|\{\.\*,\*\})$", "/*", tok), False   # ~/.* and ~/{*,.*} empty the folder as ~/* does
     if t == "*" or t.endswith("/*"):
@@ -1863,13 +2046,13 @@ def hidden_push_text(text):
                                   words[i] in ("command", "builtin", "exec", "then", "do", "else", "!")):
             i += 1
         if i >= len(words): continue
-        if words[i] == "eval" and re.search(r"\bgit\b[^\n]*\bpush\b", " ".join(words[i+1:])):
+        if words[i] == "eval" and mentions_push(" ".join(words[i+1:])):
             return True
         if (i+1 < len(words) and words[i+1] == "push" and
                 expand_literal(tokens[i][4], {}) is None):
             return True
         if (words[i] in ("echo", "printf", "cat") and separator == "|" and
-                re.search(r"\bgit\b[^\n]*\bpush\b", " ".join(words[i+1:])) and n+1 < len(segments)):
+                mentions_push(" ".join(words[i+1:])) and n+1 < len(segments)):
             consumer = [t[0] for t in segments[n+1][0]]
             while consumer and consumer[0] in ("command", "sudo", "env"): consumer.pop(0)
             if consumer and re.fullmatch(SHELL_TOKEN, os.path.basename(consumer[0])):
@@ -1882,15 +2065,18 @@ def branch_executable(cmd, depth=0):
     if depth > 32: raise PushNotJudged("literal shell nesting is too deep to judge")
     scripts, net_text, error = [], [], None
 
-    def context(text, stop):
-        contexts, quote, k = [], "", 0
+    def context(text, stop, start=((), "", 0)):
+        """The open substitutions and the quote at `stop`, and where to go on reading: pass it back as `start`."""
+        contexts, quote, k = list(start[0]), *start[1:]
         while k < stop:
+            if quote == "comment":
+                end = text.find("\n", k, stop)
+                if end < 0: k = stop; break
+                quote, k = "", end+1; continue
             ch = text[k]
             if ch == "\\" and quote != "'": k += 2; continue
             if not quote and ch == "#" and (k == 0 or text[k-1].isspace() or text[k-1] in ";&|(") and not any(c[3] for c in contexts):
-                end = text.find("\n", k, stop)
-                if end < 0: return contexts, "comment"
-                k = end+1; continue
+                quote = "comment"; continue
             if quote != "'" and text[k:k+2] == "$(":
                 contexts.append((")", quote, k+2, text[k:k+3] == "$((")); quote = ""; k += 2; continue
             if quote != "'" and ch == "`":
@@ -1902,7 +2088,7 @@ def branch_executable(cmd, depth=0):
             elif ch == "(" and contexts: contexts.append((")", quote, k+1, contexts[-1][3]))
             elif ch == ")" and contexts and contexts[-1][0] == ")": _, quote, _, _ = contexts.pop()
             k += 1
-        return contexts, quote
+        return contexts, quote, k
 
     def substitutions(raw, data=False):
         """Read written substitution bodies, respecting escaped and single-quoted data."""
@@ -1926,12 +2112,14 @@ def branch_executable(cmd, depth=0):
             k += 1
 
     heredoc = re.compile(r'''(?<!<)<<(-?)[ \t]*((?:\\[^\n]|'[^'\n]*'|"[^"\n]*"|[A-Za-z0-9_])+)(?=$|[ \t;&|)])''')
-    lines, out, i = cmd.split("\n"), [], 0
+    lines, out, i, here = cmd.split("\n"), [], 0, ((), "", 0)
     while i < len(lines):
-        line = lines[i]; prefix = "\n".join(out+[line]); offset = len(prefix)-len(line)
-        matches = []
-        for m in heredoc.finditer(line):
-            contexts, quote = context(prefix, offset+m.start())
+        line = lines[i]; matches = []
+        found = list(heredoc.finditer(line)) if "<<" in line else []
+        if found:
+            prefix = "\n".join(out+[line]); offset = len(prefix)-len(line)
+        for m in found:
+            here = context(prefix, offset+m.start(), here); contexts, quote, _ = here
             if quote or any(c[3] for c in contexts): continue
             matches.append((m, contexts))
         j, stripped, shift = i+1, line, 0
@@ -1962,10 +2150,14 @@ def branch_executable(cmd, depth=0):
             shift += m.end()-start
         out.append(stripped); i = j if matches else i+1
     source = "\n".join(out)
+    here, end = ((), "", 0), 0
     for m in re.finditer(r"[<>=]\(", source):
-        _, quote = context(source, m.start())
-        if not quote:
-            body = next(substitutions("$("+source[m.end():]), None)
+        if m.start() < end: continue               # inside the one before: read when that one is
+        here = context(source, m.start(), here)
+        if not here[1]:
+            rest = "$("+source[m.end():]
+            body = next(substitutions(rest), None)
+            end = m.end()-2+substitution_end(rest, 0)
             if body is not None: net_text.append(body)
     # Substitutions in arguments, assignments and redirections share the same net.
     # Do not append their arbitrary programs to the projected command history.
@@ -1988,7 +2180,7 @@ def branch_executable(cmd, depth=0):
     class ExpandedLine(str): pass
     result = ExpandedLine(text + "\n" + "\n".join("(\n"+s+"\n)" for s in children))
     result.expansion_error = error or next((s.expansion_error for s in children if s.expansion_error), None)
-    result.potential_sender = any(re.search(r"\bgit\b[^\n]*\bpush\b", s) for s in net_text) or any(s.potential_sender for s in children)
+    result.potential_sender = any(mentions_push(s) for s in net_text) or any(s.potential_sender for s in children)
     if hidden:
         result.expansion_error = "the push command is hidden behind eval, a shell expansion or text piped into a shell"
         result.potential_sender = True
@@ -1997,7 +2189,7 @@ def branch_executable(cmd, depth=0):
 
 def check(cmd, cwd, cfg):
     cmd_s = strip_heredocs(cmd).replace("\\\n", "")   # a backslash at the line end continues the command on the next line
-    subs = re.findall(r"\$\([^()]*\)|`[^`]*`", cmd_s)
+    subs = SUBSTITUTION_RE.findall(cmd_s)
     # a quoted string handed to a shell (`bash -c '…'`, `sh -lc "…"`, `eval '…'`) is a command, not data: keep it too
     shell_args = [m.group(1)[1:-1] for m in SHELL_ARG_RE.finditer(cmd_s)]
     bare = re.sub(r'"[^"]*"|\'[^\']*\'', " ", cmd_s) + "\n" + "\n".join(subs + shell_args)   # $(…) kept: it executes even inside quotes
@@ -2007,29 +2199,31 @@ def check(cmd, cwd, cfg):
                     (m.group(0)[0] == '"' or re.match(r"'[/\w]", m.group(0))) else " "), cmd_s) + "\n" + "\n".join(subs + shell_args)
 
     # 1 force push — incident: a shared branch's history rewritten while another session was rebasing onto it
-    if re.search(r"\bgit\b[^\n;&|]*\bpush\b[^\n;&|]*(--force(?!-with-lease|-if-includes)|\s-f\b|\s\+[\w./-])", bare):
+    if in_order(bare, r"\n;&|", r"\bgit\b", r"\bpush\b", r"--force(?!-with-lease|-if-includes)|\s-f\b|\s\+[\w./-]"):
         decide("ask", "⛔ force push. Incident: a shared branch's history was rewritten while another session was working on it; "
                       "dangling commits had to be recovered by hand. If you are behind, rebase instead. Sure this is not that case?")
 
     # 2 git add -A / . / --all / * — incident: a parallel session's half-written untracked files were swept into someone else's commit
-    if cfg["add_all"] != "off" and re.search(r"\bgit\b[^\n;&|]*\badd\b[^\n;&|]*(\s-[a-zA-Z]*A[a-zA-Z]*\b|--all\b|\s(?:\.|\.\.|\./|\.\./|:/|\*)(?=\s|$|[;&|)]))", bare):
-        decide(cfg["add_all"], ADD_ALL_REASON)
-
-    # the same with the path in quotes or written another way, and `git stage`, git's other name for `git add`
-    if cfg["add_all"] != "off" and re.search(r"\bgit(?:\s+-[Cc]\s+\S+)*\s+(?:add|stage)\s(?:[^\n;&|]*\s)?(?:-[a-zA-Z]*A[a-zA-Z]*|--all|\.|(?:\./)+\.?|:/?|\*|\$(?:PWD|\{PWD\})/?)(?=\s|$|[;&|)])", bare_p):
+    #   (the second test reads the words: a path in quotes, `git --no-pager add`, and `git stage`, git's other name for `git add`)
+    commands = [c for text in command_texts(cmd_s) for c in simple_commands(text)]
+    if cfg["add_all"] != "off" and (
+            in_order(bare, r"\n;&|", r"\bgit\b", r"\badd\b", r"\s-(?=[a-zA-Z]*A)[a-zA-Z]+\b|--all\b|\s(?:\.|\.\.|\./|\.\./|:/|\*)(?=[\s)]|$)")
+            or any(git[:1] in (["add"], ["stage"]) and adds_everything(git[1:]) for git in (git_words(words) for words, _ in commands))):
         decide(cfg["add_all"], ADD_ALL_REASON)
 
     # 3 repository made public — incident: a page describing an internal system went public without anyone deciding it should
-    if re.search(r"\bgh\b[^\n]*\b(repo\s+create|repo\s+new|repo\s+edit)\b[^\n]*(--public|--visibility[\s=]+public)", bare_p) \
-       or re.search(r"\bgh\s+api\b[^\n]*(?:private[^\n]*false|visibility[\"'=:\s]+public)", cmd_s) \
-       or (BODY_SENDER_RE.search(cmd_s) and PUBLIC_BODY_RE.search(cmd)):
+    if in_order(bare_p, r"\n", r"\bgh\b", r"\b(?:repo\s+create|repo\s+new|repo\s+edit)\b", r"--public|--visibility[\s=]+public") \
+       or in_order(cmd_s, r"\n", r"\bgh\s+api\b", r"private", r"false") \
+       or in_order(cmd_s, r"\n", r"\bgh\s+api\b", r"visibility[\"'=:\s]+public") \
+       or body_makes_public(cmd, cmd_s):
         decide("ask", "🚨 this makes a repository public. Incident: an internal document went public because nobody was asked. "
                       "Publishing publishes the whole history. Has a human seen the content and said yes?")
 
     # 4/5 judge each source/destination. An internal clean result never approves the tool call.
-    try: executable = branch_executable(cmd)
+    #   A text that names neither git nor push, whatever the quoting, has no push to read.
+    try: executable = branch_executable(cmd) if re.search("git|push", re.sub(r"[\"'\\\n]", "", cmd)) else ""
     except PushNotJudged as e:
-        if (getattr(e, "heredoc", False) or re.search(r"\bgit\b[^\n]*\bpush\b", cmd_s)
+        if (getattr(e, "heredoc", False) or mentions_push(cmd_s)
                 or re.search(r"\$[({]|`|[<>]\(", cmd_s)):
             decide("ask", f"⛔ this push was not judged by the two branch push rules: {e}.")
         executable = ""
@@ -2037,17 +2231,17 @@ def check(cmd, cwd, cfg):
 
     # 7 downloaded content piped straight into a shell or interpreter — no recorded incident; the closing step of a
     #   'curl | sh' attack chain
-    if re.search(r"(?:curl|wget|iwr)\b[^\n|]*\|\s*(?:sudo\s+)?" + SHELL_TOKEN + r"\b", bare) \
-       or re.search(r"(?:curl|wget)\b[^\n|]*\|\s*(?:python3?|node|perl|ruby)\b(?!\s+-(?:c|e|m|n|p|E)\b)", bare) \
-       or DOWNLOAD_PIPE_RE.search(bare) or DOWNLOAD_ARG_RE.search(cmd_s):
+    if any(fed and stdin_is_program(words) for words, fed in commands) or DOWNLOAD_ARG_RE.search(cmd_s):
         decide("ask", "🚨 downloaded content run straight in a shell/interpreter (a pipe, or `sh -c \"$(curl …)\"`). Save it to a file, read it, report what it is "
                       "and where it came from — do not run it blind.")
 
     # 6 recursive rm on the home folder, the filesystem root, a folder above home, or the current folder (on with no
     #   config); and on a project-level path (depth ≤ 2) under a configured root. No recorded incident here; irreversible.
+    folders = rm_folders(bare_p, cwd)
     for m in re.finditer(r"(?:^|[\s;&|(])(?:\\|/(?:usr/)?bin/)?rm\s+([^\n;&|]*)", bare_p):
-        here = rm_cwd(bare_p[:m.start() + 1], cwd)
-        for tok in rm_targets(m.group(1)):
+        while len(folders) > 1 and folders[1][0] <= m.start() + 1: folders.pop(0)
+        here = folders[0][1]
+        for tok in dict.fromkeys(rm_targets(m.group(1))):
             what = rm_builtin(tok, here)
             if what:
                 decide("ask", f"⛔ recursive rm on {tok}: that is {what}. It cannot be undone and nothing goes to a trash. "
