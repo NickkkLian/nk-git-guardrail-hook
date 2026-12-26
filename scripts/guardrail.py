@@ -2060,6 +2060,7 @@ def hidden_push_text(text):
     return False
 
 
+@functools.lru_cache(maxsize=4096)      # a heredoc inside $( … ) is read as a script and as expanded text: without this, twice per level
 def branch_executable(cmd, depth=0):
     """Read literal sending commands; expansion output is text, with a visible-mutation net."""
     if depth > 32: raise PushNotJudged("literal shell nesting is too deep to judge")
@@ -2607,8 +2608,11 @@ def selftest(full=False):
     hostile = [(h, u) for h, u in (("curl x | ", "a=/b/sudo "), ("curl x | ", "| "), ("", "curl x | "), ("", "curl x "), ("", ";a="), ("", "a= sudo "), ("", "\n"), ("", "("),
                ("", "git "), ("", "git push "), ("", "git add "), ("git add ", "-C "), ("", "$"), ("", "$("), ("git push ", "`"), ("", "gh api private "), ("", "gh repo create "),
                ("", "git\ncat <<A\nA\n"), ("git ", "<<A\n"), ("", "rm -rf a;"), ("", "cd a;rm b;"), ("git add -", "A"), ("gh api --input x ", "repos/"), ("git ", "<("), ("", "\\\""))]
+    nested = "git push"
+    for level in range(24): nested = f"echo $(bash <<A{level}\n{nested}\nA{level}\n)"
+    hostile.append((nested, ""))                                                # 564 characters took over 10 s before 0.1.10
     for head, unit in hostile:
-        text, best = head + unit * ((19999 - len(head)) // len(unit)) + "z", 9.0
+        text, best = head + (unit and unit * ((19999 - len(head)) // len(unit)) + "z"), 9.0
         for _ in range(3):
             t = time.perf_counter(); signal.setitimer(signal.ITIMER_REAL, 2)
             try:
@@ -2619,7 +2623,7 @@ def selftest(full=False):
             best = min(best, time.perf_counter() - t)
             if best < SLOW: break
         if best >= SLOW:
-            bad.append((f"{head}{unit!r} repeated to 20,000 characters", f"an answer within {SLOW} s", "over 2 s, cut off" if best == 9.0 else f"{best:.2f} s"))
+            bad.append((f"{head[:40]!r} + {unit!r} repeated to 20,000 characters", f"an answer within {SLOW} s", "over 2 s, cut off" if best == 9.0 else f"{best:.2f} s"))
     signal.signal(signal.SIGALRM, old_alarm)
     # rules 4 and 5 read a real repository: a bare origin with 25 files, one clone that is behind, one that deleted everything
     env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
@@ -2659,7 +2663,7 @@ def selftest(full=False):
             print(f"  ✘ want {w} got {g}: {c}")
         print(f"✘ guardrail selftest: {len(bad)}/{len(cases)} samples wrong"); return 2
     print(f"✔ guardrail selftest: {len(cases)} samples (ask {n['ask']} / deny {n['deny']} / allow {n['allow']}) · {len(on)} of {len(RULES)} rules on with no config file")
-    print(f"✔ {len(hostile)} hostile commands of 20,000 characters, each judged within {SLOW} s")
+    print(f"✔ {len(hostile)} hostile commands of up to 20,000 characters, each judged within {SLOW} s")
     from push_line_selftest import run as lines
     failed, _ = lines(fast=not full, linked=full)
     if full:
