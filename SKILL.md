@@ -24,7 +24,7 @@ is irreversible or dangerous.
    `protected_roots` adds your own project folders to rule 6 (paths up to two levels under those roots). The rule's
    built-in targets (the home folder, the filesystem root, the current folder) need no config.
 3. Restart the session (hooks load at start). Check it is live: `python3 ${CLAUDE_SKILL_DIR}/scripts/guardrail.py --try "git push --force"` prints `ask` and the reason.
-4. Run the quick self-test: `python3 ${CLAUDE_SKILL_DIR}/scripts/guardrail.py --selftest` (190 samples, 26 slow-pattern checks and eight push-line checks; elapsed time printed). The original summary ends `7 of 7 rules on with no config file`. `--selftest-full` additionally runs all push, projection and review regressions, including the hanging-child case; allow several minutes.
+4. Run the quick self-test: `python3 ${CLAUDE_SKILL_DIR}/scripts/guardrail.py --selftest` (251 samples, 32 slow-pattern checks and eight push-line checks; elapsed time printed). The original summary ends `7 of 7 rules on with no config file`. `--selftest-full` additionally runs all push, projection and review regressions, including the hanging-child case; allow several minutes.
 
 The longer regression suites also run directly with `--selftest`:
 - `python3 ${CLAUDE_SKILL_DIR}/scripts/push_line_selftest.py --selftest`
