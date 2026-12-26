@@ -143,7 +143,7 @@ when an earlier branch update could change the same destination baseline (includ
 for a new destination); pushes already up to date or comparing unaffected destinations do not add this ask.
 
 `--selftest` runs the 251 samples, 32 slow-pattern checks and eight quick push-line regressions (15 to 45 seconds here); it prints
-elapsed time. `--selftest-full` also runs all projection, 83 push-resolution and 100 review cases, including the
+elapsed time. `--selftest-full` also runs all projection, 94 push-resolution and 100 review cases, including the
 eight-second hanging-child test; allow several minutes. Full projection fixtures are reached through a symbolic
 link. The four standalone test scripts ship; `push_line_selftest.py` is required even for the default self-test.
 `push_work_selftest.py` adds ordinary lines, measured wipe twins, history boundaries and replay accounting;
