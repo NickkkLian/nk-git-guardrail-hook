@@ -28,7 +28,7 @@ python3 scripts/guardrail.py --try 'rm -rf ~'
 
 The demo uses invented history. `--try` reports a decision; it does not execute the quoted command. The second command should print `ask` and explain the home-folder risk. Neither command inspects your history or contacts a remote. Installation and tests are under [Try it](#try-it).
 
-Part of [nickkk-skills](https://github.com/NickkkLian/nickkk-skills): 14 agent skills that work with numbers, check an agent's work, guard a repository, and write and present.
+Part of [nickkk-skills](https://github.com/NickkkLian/nickkk-skills): 8 agent skills that work with numbers, check an agent's work, guard a repository, and write and present.
 
 ## What the hook checks
 
